@@ -1,20 +1,27 @@
-# BONELAB Quest Shader Mod
+# BONELAB Quest Shader Mod 1.0.0
 
-A MelonLoader (LemonLoader) code mod for standalone BONELAB on Quest 2.
-**Untested on a headset.**
+Visual styles for standalone BONELAB on Quest 2, using the game's built-in post-processing.
+**Not yet tested on a headset.**
 
 ## Install
 1. Patch BONELAB with LemonLoader and run the game once.
 2. Install BoneLib.
-3. Download the build: **Actions** tab, newest "Build mod" run, **QuestShaders** under Artifacts. Unzip it.
-4. Put `QuestShaders.dll` in the same `Mods` folder as BoneLib.
-5. In game: BoneMenu > Quest Shaders.
+3. **Actions** tab > newest "Build mod" run > download **QuestShaders** and unzip.
+4. Put `QuestShaders.dll` in the same `Mods` folder as BoneLib (replace the old one).
+5. In game: BoneMenu > Quest Shaders > turn **Shaders** on.
 
-## Settings
-- **Realistic Shaders**: filmic color, bloom, contrast, vignette, full-size textures, longer detail distance. Off restores the originals.
-- **Resolution**: Normal, High (1.3x, default), FourK (2x render scale, likely very laggy on Quest 2).
+## Menu
+| Item | What it does |
+|---|---|
+| Shaders | On / off. Off restores the game's settings |
+| Look | Realistic, Cinematic, Vivid, GoldenHour, ColdNight, Horror, BlackAndWhite |
+| Resolution | Normal, High (1.3x), Ultra_4K (2x, likely very laggy; resets to High on restart) |
+| Strength | How strong the color style is |
+| Glow | How much bright lights bloom |
+| Write Report To Log | Records the current state for troubleshooting |
 
-It does not add PC lighting or higher resolution textures.
+## Limits
+No new lighting, reflections or textures. If the Quest build left out some effects, they will not show.
 
-## Problems
-Check the newest MelonLoader log for lines containing `[Quest Shaders]`.
+## Development
+`dotnet run --project tests` checks the mod's logic against simplified fake game types.

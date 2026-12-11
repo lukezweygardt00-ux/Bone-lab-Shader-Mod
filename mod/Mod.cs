@@ -1,77 +1,127 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
-using System.Reflection;
 using MelonLoader;
 
-[assembly: MelonInfo(typeof(QuestShaders.Mod), "Quest Shaders", "0.1.0", "Luke")]
+[assembly: MelonInfo(typeof(QuestShaders.Mod), "Quest Shaders", "1.0.0", "Luke")]
 [assembly: MelonGame("Stress Level Zero", "BONELAB")]
 
 namespace QuestShaders
 {
-    public enum Resolution { Normal, High, FourK }
-
     public class Mod : MelonMod
     {
-        bool shaders;
-        Resolution resolution = Resolution.High;
-        object volumeObject, cameraData, oldPost;
-        float? oldScale;
+        MelonPreferences_Entry<bool> enabled;
+        MelonPreferences_Entry<int> look, resolution;
+        MelonPreferences_Entry<float> strength, glow;
+
+        readonly Stopwatch timer = Stopwatch.StartNew();
+        readonly HashSet<string> warned = new HashSet<string>();
+
+        // What we created, and the game's own values so Off can put them back.
+        object volumeObject, profile, cameraData, oldPost, oldMask;
+        int cameraId;
+        object pipeline, oldScale, oldHdr;
         object oldMip, oldAniso, oldLod;
-        readonly Stopwatch sinceLoad = new Stopwatch();
 
         public override void OnInitializeMelon()
         {
+            var c = MelonPreferences.CreateCategory("QuestShaders");
+            enabled = c.CreateEntry<bool>("Enabled", false);
+            look = c.CreateEntry<int>("Look", (int)Look.Realistic);
+            resolution = c.CreateEntry<int>("Resolution", (int)Resolution.High);
+            strength = c.CreateEntry<float>("Strength", 1f);
+            glow = c.CreateEntry<float>("Glow", 1f);
+
+            // 4K can crash a Quest 2, so never start the game in it.
+            if (resolution.Value == (int)Resolution.Ultra_4K) resolution.Value = (int)Resolution.High;
+
             Try("menu", BuildMenu);
         }
 
         public override void OnSceneWasInitialized(int buildIndex, string sceneName)
         {
-            sinceLoad.Restart();
+            // A new level has a new camera. Rebuild shortly after it loads.
+            cameraId = 0;
+            timer.Restart();
         }
 
         public override void OnUpdate()
         {
-            // Wait for the new level's camera before re-applying.
-            if (!sinceLoad.IsRunning || sinceLoad.ElapsedMilliseconds < 3000) return;
-            sinceLoad.Reset();
-            if (shaders) Apply();
+            // The game can reset graphics settings, so check again every two seconds.
+            if (!enabled.Value || timer.ElapsedMilliseconds < 2000) return;
+            Apply();
         }
 
         void BuildMenu()
         {
-            var pageType = R.Type("BoneLib.BoneMenu.Page");
-            var root = R.GetStatic(pageType, "Root");
+            var root = R.GetStatic(R.Type("BoneLib.BoneMenu.Page"), "Root");
             var white = R.New("UnityEngine.Color", 1f, 1f, 1f);
-            var page = R.Menu(root, "CreatePage", "Quest Shaders", white);
-            R.Menu(page, "CreateBool", "Realistic Shaders", white, false, (Action<bool>)(on =>
+            var page = R.Call(root, "CreatePage", "Quest Shaders", white);
+
+            R.Call(page, "CreateBool", "Shaders", white, enabled.Value, (Action<bool>)(on =>
             {
-                shaders = on;
-                if (on) Apply(); else Restore();
+                enabled.Value = on;
+                Save();
+                if (on) { cameraId = 0; Apply(); } else Restore();
             }));
-            R.Menu(page, "CreateEnum", "Resolution", white, (Enum)resolution, (Action<Enum>)(v =>
-            {
-                resolution = (Resolution)v;
-                if (shaders) Try("resolution", ApplyResolution);
-            }));
+            R.Call(page, "CreateEnum", "Look", white, (Enum)(Look)look.Value,
+                (Action<Enum>)(v => { look.Value = (int)(Look)v; Changed(); }));
+            R.Call(page, "CreateEnum", "Resolution", white, (Enum)(Resolution)resolution.Value,
+                (Action<Enum>)(v => { resolution.Value = (int)(Resolution)v; Changed(); }));
+            R.Call(page, "CreateFloat", "Strength", white, strength.Value, 0.1f, 0f, 1.5f,
+                (Action<float>)(v => { strength.Value = v; Changed(); }));
+            R.Call(page, "CreateFloat", "Glow", white, glow.Value, 0.1f, 0f, 3f,
+                (Action<float>)(v => { glow.Value = v; Changed(); }));
+            R.Call(page, "CreateFunction", "Write Report To Log", white, (Action)Report);
+        }
+
+        void Save() => Try("save", MelonPreferences.Save);
+
+        void Changed()
+        {
+            Save();
+            if (!enabled.Value) return;
+            cameraId = 0;      // forces the effects to be rebuilt
+            Apply();
         }
 
         void Apply()
         {
-            Try("resolution", ApplyResolution);
+            timer.Restart();
+            Try("resolution", ApplyPipeline);
             Try("textures", ApplyTextures);
             Try("effects", ApplyEffects);
         }
 
-        void ApplyResolution()
+        // The renderer copies its own render scale to the headset every frame,
+        // so the scale has to be set on the renderer and not on XRSettings.
+        void ApplyPipeline()
         {
-            var xr = R.Type("UnityEngine.XR.XRSettings");
-            if (oldScale == null) oldScale = (float)R.GetStatic(xr, "eyeTextureResolutionScale");
-            float scale = resolution == Resolution.FourK ? 2.0f
-                        : resolution == Resolution.High ? 1.3f
-                        : oldScale.Value;
-            R.SetStatic(xr, "eyeTextureResolutionScale", scale);
-            MelonLogger.Msg("Eye resolution scale: " + scale);
+            var type = R.Type("UnityEngine.Rendering.Universal.UniversalRenderPipelineAsset");
+            var asset = R.Cast(R.GetStatic(R.Type("UnityEngine.Rendering.GraphicsSettings"), "currentRenderPipeline"), type);
+
+            if (pipeline == null || Id(pipeline) != Id(asset))
+            {
+                RestorePipeline();
+                pipeline = asset;
+                oldScale = R.Get(asset, "renderScale");
+                oldHdr = R.Get(asset, "supportsHDR");
+            }
+
+            var choice = (Resolution)resolution.Value;
+            float scale = choice == Resolution.Ultra_4K ? 2.0f
+                        : choice == Resolution.High ? Math.Min(2.0f, (float)oldScale * 1.3f)
+                        : (float)oldScale;
+            R.Set(asset, "renderScale", scale);
+            R.Set(asset, "supportsHDR", true);      // lets bright lights glow
+        }
+
+        void RestorePipeline()
+        {
+            if (pipeline == null) return;
+            R.Set(pipeline, "renderScale", oldScale);
+            R.Set(pipeline, "supportsHDR", oldHdr);
+            pipeline = null;
         }
 
         static string MipProperty(Type q) =>
@@ -89,53 +139,101 @@ namespace QuestShaders
             }
             R.SetStatic(q, mip, 0);                       // full-size textures
             R.SetStatic(q, "anisotropicFiltering", 2);    // force on
-            R.SetStatic(q, "lodBias", 2f);                // detail stays further away
+            R.SetStatic(q, "lodBias", Math.Max(2f, (float)oldLod));
         }
+
+        static int Id(object unityObject) => (int)R.Call(unityObject, "GetInstanceID");
 
         void ApplyEffects()
         {
+            var camera = R.GetStatic(R.Type("UnityEngine.Camera"), "main");
+            if (camera == null) return;                  // still loading, try again later
+            if (cameraId == Id(camera))
+            {
+                R.Set(cameraData, "renderPostProcessing", true);
+                return;
+            }
+
             RemoveEffects();
 
-            var camera = R.GetStatic(R.Type("UnityEngine.Camera"), "main");
-            if (camera == null) throw new Exception("no main camera yet");
             var dataType = R.Type("UnityEngine.Rendering.Universal.UniversalAdditionalCameraData");
-            var data = R.Call(camera, "GetComponent", R.Il2CppType(dataType));
-            if (data == null) throw new Exception("camera has no URP data");
-            cameraData = R.Cast(data, dataType);
+            cameraData = R.Cast(R.Call(camera, "GetComponent", R.Il2CppType(dataType)), dataType);
             oldPost = R.Get(cameraData, "renderPostProcessing");
+            oldMask = R.Get(cameraData, "volumeLayerMask");
             R.Set(cameraData, "renderPostProcessing", true);
 
-            var go = R.New("UnityEngine.GameObject", "QuestShadersVolume");
-            volumeObject = go;
+            // Make sure the camera looks at layer 0, where our effects live.
+            var mask = R.Get(cameraData, "volumeLayerMask");
+            R.Set(mask, "value", (int)R.Get(mask, "value") | 1);
+            R.Set(cameraData, "volumeLayerMask", mask);
+
+            var unityObject = R.Type("UnityEngine.Object");
+            volumeObject = R.New("UnityEngine.GameObject", "QuestShadersVolume");
+            R.CallStatic(unityObject, "DontDestroyOnLoad", volumeObject);
+
             var volumeType = R.Type("UnityEngine.Rendering.Volume");
-            var volume = R.Cast(R.Call(go, "AddComponent", R.Il2CppType(volumeType)), volumeType);
+            var volume = R.Cast(R.Call(volumeObject, "AddComponent", R.Il2CppType(volumeType)), volumeType);
             R.Set(volume, "isGlobal", true);
             R.Set(volume, "priority", 1000f);
 
             var profileType = R.Type("UnityEngine.Rendering.VolumeProfile");
-            var so = R.Type("UnityEngine.ScriptableObject");
-            var profile = R.Cast(R.CallStatic(so, "CreateInstance", R.Il2CppType(profileType)), profileType);
+            profile = R.Cast(R.CallStatic(R.Type("UnityEngine.ScriptableObject"), "CreateInstance",
+                R.Il2CppType(profileType)), profileType);
+            R.Set(profile, "hideFlags", 32);             // keep through level cleanup
 
-            var tone = Add(profile, "Tonemapping");
-            Param(tone, "mode", 2);                 // ACES filmic
-            var color = Add(profile, "ColorAdjustments");
-            Param(color, "postExposure", 0.15f);
-            Param(color, "contrast", 18f);
-            Param(color, "saturation", 8f);
-            var bloom = Add(profile, "Bloom");
-            Param(bloom, "threshold", 1.0f);
-            Param(bloom, "intensity", 0.6f);
-            Param(bloom, "scatter", 0.6f);
-            var vignette = Add(profile, "Vignette");
-            Param(vignette, "intensity", 0.18f);
-
+            AddEffects();
             R.Set(volume, "sharedProfile", profile);
+            cameraId = Id(camera);
+            MelonLogger.Msg("[Quest Shaders] Look applied: " + (Look)look.Value);
         }
 
-        static object Add(object profile, string name)
+        void AddEffects()
+        {
+            var r = Recipe.For((Look)look.Value);
+            float s = Math.Max(0f, strength.Value);
+
+            // Each effect is separate, so one missing from the game does not stop the others.
+            Try("tonemapping", () =>
+            {
+                var c = Add("Tonemapping");
+                Param(c, "mode", s > 0 ? r.Tonemap : 0);
+            });
+            Try("color", () =>
+            {
+                var c = Add("ColorAdjustments");
+                Param(c, "postExposure", r.Exposure * s);
+                Param(c, "contrast", Clamp(r.Contrast * s));
+                Param(c, "saturation", Clamp(r.Saturation * s));
+                Param(c, "colorFilter", R.New("UnityEngine.Color",
+                    Mix(r.Red, s), Mix(r.Green, s), Mix(r.Blue, s)));
+            });
+            Try("white balance", () =>
+            {
+                var c = Add("WhiteBalance");
+                Param(c, "temperature", Clamp(r.Temperature * s));
+                Param(c, "tint", Clamp(r.Tint * s));
+            });
+            Try("bloom", () =>
+            {
+                var c = Add("Bloom");
+                Param(c, "threshold", 0.9f);
+                Param(c, "intensity", r.Bloom * Math.Max(0f, glow.Value));
+                Param(c, "scatter", 0.65f);
+            });
+            Try("vignette", () =>
+            {
+                var c = Add("Vignette");
+                Param(c, "intensity", Math.Min(0.6f, r.Vignette * s));
+            });
+        }
+
+        static float Clamp(float v) => Math.Max(-100f, Math.Min(100f, v));
+        static float Mix(float v, float s) => Math.Max(0f, Math.Min(1f, 1f + (v - 1f) * s));
+
+        object Add(string name)
         {
             var type = R.Type("UnityEngine.Rendering.Universal." + name);
-            return R.Cast(R.Call(profile, "Add", R.Il2CppType(type), true), type);
+            return R.Cast(R.Call(profile, "Add", R.Il2CppType(type), false), type);
         }
 
         static void Param(object component, string name, object value)
@@ -147,22 +245,20 @@ namespace QuestShaders
 
         void RemoveEffects()
         {
-            // Either object may already be gone after a level change.
-            if (volumeObject != null)
-                Try("remove volume", () => R.CallStatic(R.Type("UnityEngine.Object"), "Destroy", volumeObject));
-            if (cameraData != null && oldPost != null)
-                Try("restore camera", () => R.Set(cameraData, "renderPostProcessing", oldPost));
-            volumeObject = cameraData = oldPost = null;
+            // The old camera may already be gone after a level change.
+            var unityObject = volumeObject != null || profile != null ? R.Type("UnityEngine.Object") : null;
+            if (volumeObject != null) Quietly(() => R.CallStatic(unityObject, "Destroy", volumeObject));
+            if (profile != null) Quietly(() => R.CallStatic(unityObject, "Destroy", profile));
+            if (cameraData != null && oldPost != null) Quietly(() => R.Set(cameraData, "renderPostProcessing", oldPost));
+            if (cameraData != null && oldMask != null) Quietly(() => R.Set(cameraData, "volumeLayerMask", oldMask));
+            volumeObject = profile = cameraData = oldPost = oldMask = null;
+            cameraId = 0;
         }
 
         void Restore()
         {
             Try("effects off", RemoveEffects);
-            Try("resolution off", () =>
-            {
-                if (oldScale != null)
-                    R.SetStatic(R.Type("UnityEngine.XR.XRSettings"), "eyeTextureResolutionScale", oldScale.Value);
-            });
+            Try("resolution off", RestorePipeline);
             Try("textures off", () =>
             {
                 if (oldMip == null) return;
@@ -170,89 +266,31 @@ namespace QuestShaders
                 R.SetStatic(q, MipProperty(q), oldMip);
                 R.SetStatic(q, "anisotropicFiltering", oldAniso);
                 R.SetStatic(q, "lodBias", oldLod);
+                oldMip = null;
             });
         }
 
-        static void Try(string what, Action a)
+        void Report()
+        {
+            MelonLogger.Msg("[Quest Shaders] shaders=" + enabled.Value + " look=" + (Look)look.Value +
+                " resolution=" + (Resolution)resolution.Value + " effectsBuilt=" + (cameraId != 0) +
+                " renderScale=" + (pipeline == null ? "unchanged" : R.Get(pipeline, "renderScale").ToString()) +
+                " problems=" + (warned.Count == 0 ? "none" : string.Join(" | ", warned)));
+        }
+
+        static void Quietly(Action a)
+        {
+            try { a(); } catch (Exception) { /* object was destroyed with its level */ }
+        }
+
+        void Try(string what, Action a)
         {
             try { a(); }
-            catch (Exception e) { MelonLogger.Warning("[Quest Shaders] " + what + " failed: " + (e.InnerException ?? e).Message); }
-        }
-    }
-
-    // Small reflection helpers, so no game DLLs are needed to build.
-    static class R
-    {
-        const BindingFlags Statics = BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy;
-
-        public static Type Type(string name) =>
-            AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(name, false)).FirstOrDefault(t => t != null)
-            ?? throw new Exception("type not found: " + name);
-
-        static PropertyInfo Prop(Type t, string n, BindingFlags f)
-        {
-            // Walk up the types so redeclared properties are not ambiguous.
-            for (var c = t; c != null; c = c.BaseType)
+            catch (Exception e)
             {
-                var p = c.GetProperty(n, f | BindingFlags.DeclaredOnly);
-                if (p != null) return p;
+                var message = what + " failed: " + (e.InnerException ?? e).Message;
+                if (warned.Add(message)) MelonLogger.Warning("[Quest Shaders] " + message);   // once each
             }
-            throw new Exception("property not found: " + t.Name + "." + n);
-        }
-
-        static object Fit(object v, Type t) => v != null && t.IsEnum && !t.IsInstanceOfType(v) ? Enum.ToObject(t, v) : v;
-
-        public static object Get(object o, string n) => Prop(o.GetType(), n, BindingFlags.Public | BindingFlags.Instance).GetValue(o);
-        public static object GetStatic(Type t, string n) => Prop(t, n, Statics).GetValue(null);
-        public static void Set(object o, string n, object v)
-        {
-            var p = Prop(o.GetType(), n, BindingFlags.Public | BindingFlags.Instance);
-            p.SetValue(o, Fit(v, p.PropertyType));
-        }
-        public static void SetStatic(Type t, string n, object v)
-        {
-            var p = Prop(t, n, Statics);
-            p.SetValue(null, Fit(v, p.PropertyType));
-        }
-
-        static object Invoke(Type t, object target, string name, BindingFlags f, object[] args)
-        {
-            foreach (var m in t.GetMethods(f).Where(m => m.Name == name && !m.IsGenericMethodDefinition))
-            {
-                var ps = m.GetParameters();
-                if (ps.Length < args.Length) continue;
-                if (!args.Select((a, i) => a == null || ps[i].ParameterType.IsInstanceOfType(a)).All(x => x)) continue;
-                if (!ps.Skip(args.Length).All(p => p.HasDefaultValue)) continue;
-                return m.Invoke(target, args.Concat(ps.Skip(args.Length).Select(p => p.DefaultValue)).ToArray());
-            }
-            throw new Exception("method not found: " + t.Name + "." + name);
-        }
-
-        public static object Call(object o, string n, params object[] a) =>
-            Invoke(o.GetType(), o, n, BindingFlags.Public | BindingFlags.Instance, a);
-        public static object CallStatic(Type t, string n, params object[] a) => Invoke(t, null, n, Statics, a);
-        public static object Menu(object page, string n, params object[] a) => Call(page, n, a);
-
-        public static object New(string type, params object[] args)
-        {
-            var t = Type(type);
-            var c = t.GetConstructors().First(k => k.GetParameters().Length == args.Length &&
-                k.GetParameters().Select((p, i) => p.ParameterType.IsInstanceOfType(args[i])).All(x => x));
-            return c.Invoke(args);
-        }
-
-        public static object Il2CppType(Type t)
-        {
-            var m = Type("Il2CppInterop.Runtime.Il2CppType").GetMethods(Statics)
-                .First(x => x.Name == "From" && x.GetParameters()[0].ParameterType == typeof(Type));
-            var args = m.GetParameters().Length == 1 ? new object[] { t } : new object[] { t, true };
-            return m.Invoke(null, args);
-        }
-
-        public static object Cast(object o, Type t)
-        {
-            var m = o.GetType().GetMethods().First(x => x.Name == "TryCast" && x.IsGenericMethodDefinition);
-            return m.MakeGenericMethod(t).Invoke(o, null) ?? throw new Exception("cast failed: " + t.Name);
         }
     }
 }
